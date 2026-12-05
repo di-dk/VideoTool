@@ -5,6 +5,9 @@ on:
   push:
     branches: [main, slow-motion]
 
+permissions:
+  contents: write
+
 jobs:
   apk:
     runs-on: ubuntu-24.04
@@ -70,3 +73,14 @@ jobs:
         with:
           name: VideoTool-apk
           path: VideoTool-*.apk
+
+      - name: Publish APK to the branch's pre-release (direct .apk download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${GITHUB_REF_NAME//\//-}"
+          cp VideoTool-*.apk VideoTool.apk
+          gh release view "$TAG" > /dev/null 2>&1 || \
+            gh release create "$TAG" --prerelease --target "$GITHUB_SHA" --title "Latest build ($GITHUB_REF_NAME)" \
+              --notes "Debug APK built automatically from the $GITHUB_REF_NAME branch. Replaced on every push."
+          gh release upload "$TAG" VideoTool.apk --clobber
