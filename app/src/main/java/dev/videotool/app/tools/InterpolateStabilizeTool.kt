@@ -26,8 +26,19 @@ class InterpolateStabilizeTool : VideoTool {
                 ToolOption.Choice.Item("x2", "2×"),
                 ToolOption.Choice.Item("60", "60 fps"),
                 ToolOption.Choice.Item("120", "120 fps"),
+                ToolOption.Choice.Item("orig", "Same as video"),
             ), default = "x2",
-            help = "Must be higher than the video's current frame rate.",
+            help = "Frame rate of the saved video. Without slow motion it must be higher than the video's current frame rate.",
+        ),
+        ToolOption.Choice(
+            "slowmo", "Slow motion",
+            listOf(
+                ToolOption.Choice.Item("1", "Off"),
+                ToolOption.Choice.Item("2", "2× slower"),
+                ToolOption.Choice.Item("4", "4× slower"),
+                ToolOption.Choice.Item("8", "8× slower"),
+            ), default = "1",
+            help = "Saves a slowed-down video. The new in-between frames keep it smooth. Sound is slowed too, at the same pitch.",
         ),
         ToolOption.Choice(
             "engine", "Interpolation engine",
@@ -54,12 +65,20 @@ class InterpolateStabilizeTool : VideoTool {
     )
 
     private fun targetFps(options: Map<String, String>, info: VideoInfo): Double =
-        when (val v = options["fps"] ?: "x2") { "x2" -> info.fps * 2; else -> v.toDouble() }
+        when (val v = options["fps"] ?: "x2") { "x2" -> info.fps * 2; "orig" -> info.fps; else -> v.toDouble() }
+
+    /** How many times slower the result plays (1 = normal speed). */
+    private fun slowFactor(options: Map<String, String>): Int = options["slowmo"]?.toIntOrNull()?.coerceIn(1, 8) ?: 1
+
+    /** Pitch-preserving audio slow-down; atempo only goes down to 0.5 per instance, so chain it. */
+    private fun atempo(slow: Int): String = generateSequence(slow.toDouble()) { it / 2 }.takeWhile { it > 1.0001 }
+        .joinToString(",") { "atempo=" + fmt(if (it >= 2) 0.5 else 1.0 / it) }
 
     override fun outputSuffix(options: Map<String, String>, info: VideoInfo): String {
         val t = targetFps(options, info)
         val fpsLabel = if (t % 1.0 < 0.01) "${t.toInt()}fps" else String.format(Locale.US, "%.1ffps", t)
-        return "_$fpsLabel" + if ((options["stabilize"] ?: "off") != "off") "_stab" else ""
+        val slow = slowFactor(options)
+        return "_$fpsLabel" + (if (slow > 1) "_slowmo${slow}x" else "") + if ((options["stabilize"] ?: "off") != "off") "_stab" else ""
     }
 
     private fun fmt(d: Double) = String.format(Locale.US, "%.3f", d)
@@ -80,21 +99,30 @@ class InterpolateStabilizeTool : VideoTool {
 
     override suspend fun run(job: JobContext) {
         val info = job.info
+        // target = playback frame rate of the result; frames are generated at target * slow per source second,
+        // then played at target, so the video runs `slow` times slower.
         val target = targetFps(job.options, info)
-        if (target <= info.fps + 0.5) {
-            throw ToolFailed("This video is already ${fmt(info.fps)} fps. Choose a target above that.")
+        val slow = slowFactor(job.options)
+        val genFps = target * slow
+        if (genFps <= info.fps + 0.5) {
+            throw ToolFailed(
+                if (slow > 1) "This video is already ${fmt(info.fps)} fps, so that slow motion would add no new frames. Pick a higher frame rate or a stronger slow motion."
+                else "This video is already ${fmt(info.fps)} fps. Choose a target above that, or turn on slow motion."
+            )
         }
+        val audioSlow = if (slow > 1 && info.hasAudio) listOf("-af", atempo(slow)) else emptyList()
         val stab = job.opt("stabilize")
         val engine = job.opt("engine")
         val dur = max(info.durationSec, 0.1)
+        val outDur = dur * slow
         val trf = File(job.workDir, "motion.trf")
         val out = job.output
         out.parentFile?.mkdirs()
 
         if (engine == "ffmpeg") {
             val minterp = if (job.opt("ffquality") == "high")
-                "minterpolate=fps=${fmt(target)}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
-            else "minterpolate=fps=${fmt(target)}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:vsbmc=0"
+                "minterpolate=fps=${fmt(genFps)}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+            else "minterpolate=fps=${fmt(genFps)}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:vsbmc=0"
             var base = 0f
             if (stab != "off") {
                 job.progress(0f, "Analysing camera shake")
@@ -103,11 +131,12 @@ class InterpolateStabilizeTool : VideoTool {
                 }
                 base = 0.2f
             }
-            val vf = listOfNotNull(if (stab != "off") stabFilter(stab, trf) else null, minterp, evenSize).joinToString(",")
+            val retime = if (slow > 1) "setpts=$slow*PTS,fps=${fmt(target)}" else null
+            val vf = listOfNotNull(if (stab != "off") stabFilter(stab, trf) else null, minterp, retime, evenSize).joinToString(",")
             job.ffmpeg.run(
-                listOf("-i", job.input.path, "-map", "0:v:0", "-map", "0:a:0?", "-vf", vf) + encode + audio +
+                listOf("-i", job.input.path, "-map", "0:v:0", "-map", "0:a:0?", "-vf", vf) + encode + audioSlow + audio +
                     listOf("-movflags", "+faststart", out.path)
-            ) { job.progress(base + (it / dur).toFloat() * (1f - base), if (stab != "off") "Stabilizing and interpolating" else "Interpolating") }
+            ) { job.progress(base + (it / outDur).toFloat() * (1f - base), if (stab != "off") "Stabilizing and interpolating" else "Interpolating") }
             return
         }
 
@@ -128,7 +157,7 @@ class InterpolateStabilizeTool : VideoTool {
             span0 = 0.2f
         }
         val base = job.ffmpeg.probe(source.path)
-        val ratio = target / base.fps
+        val ratio = genFps / base.fps
         val modelDir = ModelStore.rifeModel(job.app)
         val segLen = (200.0 / base.fps).coerceIn(1.5, 6.0)
         val nSeg = max(1, Math.ceil(base.durationSec / segLen).toInt())
@@ -173,7 +202,7 @@ class InterpolateStabilizeTool : VideoTool {
         val list = File(job.workDir, "segments.txt").apply { writeText(segments.joinToString("\n") { "file '${it.path}'" }) }
         job.ffmpeg.run(
             listOf("-f", "concat", "-safe", "0", "-i", list.path, "-i", source.path, "-map", "0:v:0", "-map", "1:a:0?",
-                "-c:v", "copy") + audio + listOf("-movflags", "+faststart", out.path)
+                "-c:v", "copy") + audioSlow + audio + listOf("-movflags", "+faststart", out.path)
         )
     }
 }

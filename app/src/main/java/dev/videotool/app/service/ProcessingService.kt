@@ -90,9 +90,12 @@ class ProcessingService : LifecycleService() {
                         val dest = File(cacheDir, "preview.mp4")
                         val fit = if (stacked) "scale=${outInfo.width / 2 * 2}:-2" else "scale=-2:${outInfo.height / 2 * 2}"
                         val stack = if (stacked) "vstack" else "hstack"
+                        // Slow-motion results are longer than the clip; slow the original by the same amount so both stay in step.
+                        val slow = outInfo.durationSec / maxOf(info.durationSec, 0.1)
+                        val slowOrig = if (slow > 1.2) "setpts=${"%.4f".format(java.util.Locale.US, slow)}*PTS," else ""
                         // Original is brought to the processed frame rate (duplicated frames) so both play in lockstep.
                         ffmpeg.run(listOf("-i", source.path, "-i", output.path, "-filter_complex",
-                            "[0:v]fps=$target,$fit,setsar=1[a];[1:v]$fit,setsar=1[b];[a][b]$stack=inputs=2,scale=trunc(iw/2)*2:trunc(ih/2)*2[v]",
+                            "[0:v]${slowOrig}fps=$target,$fit,setsar=1[a];[1:v]$fit,setsar=1[b];[a][b]$stack=inputs=2,scale=trunc(iw/2)*2:trunc(ih/2)*2[v]",
                             "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
                             "-movflags", "+faststart", dest.path))
                         val pInfo = ffmpeg.probe(dest.path)

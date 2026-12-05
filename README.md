@@ -8,7 +8,7 @@ An Android toolbox for editing video on the phone. Tools are small plug-ins, so 
 
 | Tool | What it does |
 |---|---|
-| **Smooth & Stabilize** | Raises the frame rate (2×, 60 or 120 fps) using **RIFE** AI interpolation on the GPU (Vulkan) or FFmpeg `minterpolate` on the CPU, with optional two-pass **vid.stab** stabilization (Off / Light / Strong). |
+| **Smooth & Stabilize** | Raises the frame rate (2×, 60 or 120 fps) using **RIFE** AI interpolation on the GPU (Vulkan) or FFmpeg `minterpolate` on the CPU, with optional two-pass **vid.stab** stabilization (Off / Light / Strong). Can also save the result as **slow motion** (2×, 4× or 8× slower): the extra in-between frames keep it smooth, and the sound is slowed at the same pitch. |
 
 Results are saved to `Movies/VideoTool` and show up in the gallery. Long jobs run in a foreground service (progress notification, cancel button), so they keep going with the screen off.
 
